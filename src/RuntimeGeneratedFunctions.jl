@@ -85,7 +85,8 @@ struct RuntimeGeneratedFunction{argnames, cache_tag, context_tag, id, B} <: Func
             delete!(def, :name)
             delete!(def, :params)
             id, cached = _cache_signature(cache_tag, _Signature(combinedef(def)))
-            signature = _resolve_signatures(cache_tag, context_tag, Val(id))
+            signatures = _resolve_signatures(cache_tag, context_tag, Val(id))
+            signature = _cache_resolved_signatures(cache_tag, context_tag, id, signatures)
         end
         return new{signature, cache_tag, context_tag, id, typeof(cached)}(cached)
     end
@@ -254,11 +255,12 @@ end
 function generated_callfunc end
 function _resolve_signatures end
 
-function generated_callfunc_body(argnames, cache_tag, id, nargs, kwnames)
+function generated_callfunc_body(argnames, cache_tag, context_tag, id, nargs, kwnames)
     body = _lookup_body(cache_tag, id)
     @assert body !== nothing
     if body isa _Signature
-        return _signature_call(body, argnames, nargs, kwnames)
+        signatures = _lookup_resolved_signatures(cache_tag, context_tag, id, argnames)
+        return _signature_call(body, signatures, nargs, kwnames)
     end
     nargs == length(argnames) && isempty(kwnames) || return _wrong_signature()
     setup = (:($(argnames[i]) = @inbounds ˍ₋rgf₋args[$i]) for i in 1:nargs)
@@ -276,21 +278,18 @@ _argument_types(args::Tuple) = Tuple{map(_dispatch_type, args)...}
 
 struct _UnboundParameter end
 
-@inline @generated function _where_parameters(
-        ::Type{Actual}, ::Type{Signature}, ::Val{Names}
-    ) where {Actual, Signature, Names}
+Base.@assume_effects :foldable function _where_parameters(actual, signature, names)
     # This is Julia's method-signature intersection, including its static
     # parameter environment (in binder order). Only the types enter staging.
     _, parameters = ccall(
-        :jl_type_intersection_with_env, Any, (Any, Any), Actual, Signature
+        :jl_type_intersection_with_env, Any, (Any, Any), actual, signature
     )
-    signature = Signature
     bindings = Dict{Symbol, Any}()
     for value in parameters
         bindings[signature.var.name] = value
         signature = signature.body
     end
-    return QuoteNode(map(name -> get(bindings, name, _UnboundParameter()), Names))
+    return map(name -> get(bindings, name, _UnboundParameter()), names)
 end
 
 parameter_name(param::Symbol) = param
@@ -316,7 +315,7 @@ function _resolved_signature_expression(cache_tag, id)
     # as Julia does for method definitions. Calls can specialize on those types.
     full = signature_type(types, where_params)
     prefixes = (signature_type(types[1:n], where_params) for n in required:(fixed - 1))
-    return Expr(:curly, GlobalRef(Core, :Tuple), full, prefixes...)
+    return Expr(:call, GlobalRef(Core, :tuple), full, prefixes...)
 end
 
 function _signature_call(signature::_Signature, signatures, nargs, kwnames)
@@ -328,12 +327,12 @@ function _signature_call(signature::_Signature, signatures, nargs, kwnames)
     end
 
     supplied = min(nargs, fixed)
-    expected = signatures.parameters[1]
+    expected = first(signatures)
     names = Tuple(map(parameter_name, where_params))
     checks = Any[]
     if supplied < fixed
         # Dispatch the supplied prefix before evaluating any positional defaults.
-        prefix_type = signatures.parameters[supplied - required + 2]
+        prefix_type = signatures[supplied - required + 2]
         _check_signature!(checks, prefix_type, :ˍ₋rgf₋args, names)
     end
 
@@ -409,7 +408,7 @@ function _check_signature!(checks, signature, values, names)
     push!(checks, :($actual <: $signature || $(_wrong_signature())))
     if !isempty(names)
         parameters = gensym(:parameters)
-        push!(checks, :(local $parameters = $_where_parameters($actual, $signature, $Val($(QuoteNode(names))))))
+        push!(checks, :(local $parameters = $_where_parameters($actual, $signature, $(QuoteNode(names)))))
         for (i, name) in enumerate(names)
             push!(checks, :(local $name))
             push!(
@@ -575,6 +574,28 @@ function _lookup_body(cache_tag, id)
     return _cached_value(body)
 end
 
+function _cache_resolved_signatures(cache_tag, context_tag, id, signatures)
+    # A UnionAll can lose its static variable when used as a type parameter.
+    # Keep the original signature values alongside the canonical source.
+    return lock(_cache_lock) do
+        cache = getfield(parentmodule(cache_tag), _cachename)
+        key = (id, context_tag)
+        entries = _cache_get(cache, key)
+        entries isa _NotFound && (entries = ())
+        slot = findfirst(existing -> existing == signatures, entries)
+        if isnothing(slot)
+            _cache_setindex!(cache, key, (entries..., signatures))
+            slot = length(entries) + 1
+        end
+        return slot
+    end
+end
+
+function _lookup_resolved_signatures(cache_tag, context_tag, id, slot)
+    cache = getfield(parentmodule(cache_tag), _cachename)
+    return _cache_getindex(cache, (id, context_tag))[slot]
+end
+
 """
     RuntimeGeneratedFunctions.init(mod)
 
@@ -637,8 +658,7 @@ function init(mod)
                             ˍ₋rgf₋id,
                         }
                         return $RuntimeGeneratedFunctions.generated_callfunc_body(
-                            ˍ₋rgf₋argnames,
-                            ˍ₋rgf₋cache_tag,
+                            ˍ₋rgf₋argnames, ˍ₋rgf₋cache_tag, $_tagname,
                             ˍ₋rgf₋id, length(ˍ₋rgf₋args), fieldnames(ˍ₋rgf₋kwargs)
                         )
                     end
@@ -933,8 +953,9 @@ function get_expression(
     return Expr(:->, Expr(:tuple, argnames...), body)
 end
 
-struct _SerializedSignature{argnames, cache_tag, context_tag}
+struct _SerializedSignature{cache_tag, context_tag}
     expression::Expr
+    signatures::Tuple
     dropped::Bool
 end
 
@@ -942,20 +963,23 @@ function Serialization.serialize(
         s::AbstractSerializer,
         f::RuntimeGeneratedFunction{argnames, cache_tag, context_tag, id, _Signature},
     ) where {argnames, cache_tag, context_tag, id}
+    signatures = _lookup_resolved_signatures(cache_tag, context_tag, id, argnames)
     return serialize(
-        s, _SerializedSignature{argnames, cache_tag, context_tag}(
-            get_expression(f), false,
+        s, _SerializedSignature{cache_tag, context_tag}(
+            get_expression(f), signatures, false,
         )
     )
 end
 
 function Serialization.deserialize(
-        s::AbstractSerializer, ::Type{_SerializedSignature{argnames, cache_tag, context_tag}},
-    ) where {argnames, cache_tag, context_tag}
+        s::AbstractSerializer, ::Type{_SerializedSignature{cache_tag, context_tag}},
+    ) where {cache_tag, context_tag}
     signature = _Signature(deserialize(s))
+    signatures = deserialize(s)
     dropped = deserialize(s)
     id, cached = _cache_signature(cache_tag, signature)
-    f = RuntimeGeneratedFunction{argnames, cache_tag, context_tag, id}(cached)
+    slot = _cache_resolved_signatures(cache_tag, context_tag, id, signatures)
+    f = RuntimeGeneratedFunction{slot, cache_tag, context_tag, id}(cached)
     return dropped ? drop_expr(f) : f
 end
 
@@ -977,9 +1001,10 @@ function Serialization.serialize(
     }
     body = _lookup_body(cache_tag, id)
     if body isa _Signature
+        signatures = _lookup_resolved_signatures(cache_tag, context_tag, id, argnames)
         return serialize(
-            s, _SerializedSignature{argnames, cache_tag, context_tag}(
-                body.expression, true,
+            s, _SerializedSignature{cache_tag, context_tag}(
+                body.expression, signatures, true,
             )
         )
     end
