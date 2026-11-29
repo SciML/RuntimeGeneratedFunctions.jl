@@ -37,7 +37,9 @@ it represents one callable method and does not participate in method dispatch.
   `function_expression` are resolved. It must have been initialized with
   [`init`](@ref).
 - `function_expression::Expr`: an anonymous-function or function-definition
-  expression whose body becomes the callable function.
+  expression whose body becomes the callable function. Positional arity and
+  annotations are enforced without converting arguments. For example, a
+  generated `(x::Int) -> 7` accepts `1` and throws `MethodError` for `1.0`.
 
 # Keywords
 
@@ -84,6 +86,11 @@ struct RuntimeGeneratedFunction{argnames, cache_tag, context_tag, id, B} <: Func
             def[:body] = body
             delete!(def, :name)
             delete!(def, :params)
+            if opaque_closures
+                for key in (:args, :kwargs)
+                    haskey(def, key) && (def[key] = map(_opaque_default, def[key]))
+                end
+            end
             id, cached = _cache_signature(cache_tag, _Signature(combinedef(def)))
             signatures = _resolve_signatures(cache_tag, context_tag, Val(id))
             signature = _cache_resolved_signatures(cache_tag, context_tag, id, signatures)
@@ -295,44 +302,62 @@ end
 parameter_name(param::Symbol) = param
 parameter_name(param::Expr) = param.head === :comparison ? param.args[3] : first(param.args)
 
-function _positional_signature(def)
-    arguments = map(positional_argument, get(def, :args, Any[]))
-    vararg = !isempty(arguments) && last(arguments).variadic
-    fixed = length(arguments) - vararg
-    required = count(arg -> !arg.optional, view(arguments, 1:fixed))
-    return arguments, vararg, fixed, required
-end
-
 function _resolved_signature_expression(cache_tag, id)
     def = splitdef(_lookup_body(cache_tag, id).expression)
-    arguments, _, fixed, required = _positional_signature(def)
+    arguments = map(positional_argument, get(def, :args, Any[]))
     where_params = get(def, :whereparams, [])
     types = map(arguments) do arg
-        return arg.variadic && !arg.vararg_type ?
+        return arg.variadic ?
             Expr(:curly, GlobalRef(Core, :Vararg), arg.annotation) : arg.annotation
     end
     # Staging in the context module resolves annotations at construction time,
     # as Julia does for method definitions. Calls can specialize on those types.
     full = signature_type(types, where_params)
-    prefixes = (signature_type(types[1:n], where_params) for n in required:(fixed - 1))
-    return Expr(:call, GlobalRef(Core, :tuple), full, prefixes...)
+    first_optional = something(findfirst(arg -> arg.optional, arguments), length(arguments) + 1)
+    prefixes = (
+        signature_type(types[1:n], where_params) for n in (first_optional - 1):(length(types) - 1)
+    )
+    variadic = !isempty(arguments) && _vararg_annotation(last(arguments), where_params)
+    return Expr(:call, GlobalRef(@__MODULE__, :_resolved_signature_values), variadic, full, prefixes...)
+end
+
+function _vararg_annotation(arg, where_params)
+    arg.variadic && return true
+    annotation = arg.annotation
+    reference = annotation isa Expr && annotation.head === :curly ? first(annotation.args) : annotation
+    if (reference isa Symbol || reference isa GlobalRef || (reference isa Expr && reference.head === :.)) &&
+            !any(param -> parameter_name(param) === reference, where_params)
+        return :($typeof($reference) === $(typeof(Vararg)))
+    end
+    return false
+end
+
+function _resolved_signature_values(variadic, full, prefixes...)
+    tuple_type = full
+    while tuple_type isa UnionAll
+        tuple_type = tuple_type.body
+    end
+    tail = isempty(tuple_type.parameters) ? nothing : last(tuple_type.parameters)
+    return (variadic || tail isa typeof(Vararg), full, prefixes...)
 end
 
 function _signature_call(signature::_Signature, signatures, nargs, kwnames)
     def = splitdef(signature.expression)
-    arguments, vararg, fixed, required = _positional_signature(def)
+    arguments = map(positional_argument, get(def, :args, Any[]))
+    vararg, expected = signatures
+    fixed = length(arguments) - vararg
+    required = count(arg -> !arg.optional, view(arguments, 1:fixed))
     where_params = get(def, :whereparams, [])
     if nargs < required || (!vararg && nargs > fixed)
         return _wrong_signature()
     end
 
     supplied = min(nargs, fixed)
-    expected = first(signatures)
     names = Tuple(map(parameter_name, where_params))
     prefix = Any[]
     if supplied < fixed
         # Dispatch the supplied prefix before evaluating any positional defaults.
-        prefix_type = signatures[supplied - required + 2]
+        prefix_type = signatures[supplied - required + 3]
         _check_signature!(prefix, prefix_type, :ˍ₋rgf₋args, names)
     end
 
@@ -706,13 +731,19 @@ function positional_argument(arg)
     variadic = arg isa Expr && arg.head === :(...)
     arg = variadic ? only(arg.args) : arg
     annotation = arg isa Expr && arg.head === :(::) ? last(arg.args) : GlobalRef(Core, :Any)
-    vararg_type = annotation === :Vararg ||
-        (annotation isa Expr && annotation.head === :curly && first(annotation.args) === :Vararg)
     name = argument_name(arg)
     return (;
         name = isnothing(name) ? gensym(:argument) : name,
-        annotation, optional, default, variadic = variadic || vararg_type, vararg_type,
+        annotation, optional, default, variadic,
     )
+end
+
+_opaque_default(arg) = arg
+function _opaque_default(arg::Expr)
+    if arg.head === :kw || arg.head === :(=)
+        return Expr(arg.head, first(arg.args), closures_to_opaque(last(arg.args)))
+    end
+    return arg
 end
 
 struct _ExpressionHashState

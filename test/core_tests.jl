@@ -119,6 +119,32 @@ end
     @test @RuntimeGeneratedFunction(:(f(x::T, y = zero(T)) where {T} = (x, y)))(2) === (2, 0)
 end
 
+const FixedTail = Vararg{Int, 2}
+
+@testset "Closure defaults and vararg bindings" begin
+    native_positional(x, g = y -> y + x) = g(2)
+    native_keywords(x; g = y -> y + x) = g(2)
+    positional = @RuntimeGeneratedFunction(:(f(x, g = (y -> y + x)) = g(2)))
+    keywords = @RuntimeGeneratedFunction(:(f(x; g = (y -> y + x)) = g(2)))
+    @test positional(3) === native_positional(3) === 5
+    @test keywords(3) === native_keywords(3) === 5
+    @test positional(3, identity) === native_positional(3, identity) === 2
+    @test keywords(3; g = identity) === native_keywords(3; g = identity) === 2
+
+    native_vararg(xs::Core.Vararg{Int}) = xs
+    qualified = @RuntimeGeneratedFunction(:(f(xs::Core.Vararg{Int}) = xs))
+    explicit = @RuntimeGeneratedFunction(
+        Expr(:->, Expr(:(::), :xs, Expr(:curly, GlobalRef(Core, :Vararg), :Int)), :xs)
+    )
+    for f in (qualified, explicit), xs in ((), (1,), (1, 2))
+        @test f(xs...) === native_vararg(xs...) === xs
+    end
+    native_fixed(xs::FixedTail) = xs
+    aliased = @RuntimeGeneratedFunction(:(f(xs::FixedTail) = xs))
+    @test aliased(1, 2) === native_fixed(1, 2) === (1, 2)
+    @test_throws MethodError aliased(1)
+end
+
 @testset "Annotations retain their module bindings" begin
     int_context, float_context = Module(:TypeContext), Module(:TypeContext)
     Core.eval(int_context, :(const NumberType = Int))
