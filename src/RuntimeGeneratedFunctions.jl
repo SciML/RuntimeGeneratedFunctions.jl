@@ -329,37 +329,53 @@ function _signature_call(signature::_Signature, signatures, nargs, kwnames)
     supplied = min(nargs, fixed)
     expected = first(signatures)
     names = Tuple(map(parameter_name, where_params))
-    checks = Any[]
+    prefix = Any[]
     if supplied < fixed
         # Dispatch the supplied prefix before evaluating any positional defaults.
         prefix_type = signatures[supplied - required + 2]
-        _check_signature!(checks, prefix_type, :ˍ₋rgf₋args, names)
+        _check_signature!(prefix, prefix_type, :ˍ₋rgf₋args, names)
     end
 
+    bindings = Any[]
     for i in 1:fixed
         arg = arguments[i]
         value = i <= supplied ? :(@inbounds ˍ₋rgf₋args[$i]) : arg.default
-        push!(checks, :(local $(arg.name) = $value))
+        push!(bindings, :($(arg.name) = $value))
     end
     values = :ˍ₋rgf₋args
     if supplied < fixed
         values = Expr(:tuple, (arg.name for arg in view(arguments, 1:fixed))...)
     end
     if vararg
-        push!(checks, :(local $(last(arguments).name) = ˍ₋rgf₋args[$(fixed + 1):end]))
+        push!(bindings, :($(last(arguments).name) = ˍ₋rgf₋args[$(fixed + 1):end]))
     end
+
+    checks = Any[]
     _check_signature!(checks, expected, values, names)
-    _bind_keywords!(checks, get(def, :kwargs, []), kwnames)
     body = def[:body]
     if haskey(def, :rtype)
         rtype = gensym(:return_type)
-        push!(checks, :(local $rtype = $(def[:rtype])))
-        push!(checks, Expr(:meta, Symbol("ret-type"), rtype))
+        body = Expr(
+            :block, :(local $rtype = $(def[:rtype])), Expr(:meta, Symbol("ret-type"), rtype), body
+        )
     end
-    return Expr(:block, checks..., body)
+    body = _bind_keywords(get(def, :kwargs, []), kwnames, body)
+    return Expr(:block, prefix..., _bind_arguments(bindings, Expr(:block, checks..., body)))
 end
 
-function _bind_keywords!(checks, arguments, kwnames)
+function _bind_arguments(bindings, body)
+    # Each default sees preceding bindings, while its own name and subsequent
+    # names still resolve in the enclosing scope.
+    return isempty(bindings) ? body : Expr(:let, Expr(:block, bindings...), body)
+end
+
+function _checked_keyword(value, annotation)
+    value isa annotation || throw(TypeError(Symbol("keyword argument"), "", annotation, value))
+    return value
+end
+
+function _bind_keywords(arguments, kwnames, body)
+    bindings = Any[]
     rest = nothing
     remaining = Symbol[kwnames...]
     for raw in arguments
@@ -377,24 +393,18 @@ function _bind_keywords!(checks, arguments, kwnames)
         else
             :(throw($UndefKeywordError($name)))
         end
-        push!(checks, :(local $(arg.name) = $value))
-        annotation = gensym(:keyword_type)
-        push!(checks, :(local $annotation = $(arg.annotation)))
         push!(
-            checks, :(
-                $(arg.name) isa $annotation ||
-                    throw($TypeError($(QuoteNode(Symbol("keyword argument"))), "", $annotation, $(arg.name)))
-            )
+            bindings, :($(arg.name) = $_checked_keyword($value, $(arg.annotation)))
         )
     end
     if rest !== nothing
         values = Expr(:tuple, (Expr(:call, getproperty, :ˍ₋rgf₋kwargs, QuoteNode(k)) for k in remaining)...)
         rest_kwargs = :($NamedTuple{$(QuoteNode(Tuple(remaining)))}($values))
-        push!(checks, :(local $rest = $pairs($rest_kwargs)))
+        push!(bindings, :($rest = $pairs($rest_kwargs)))
     elseif !isempty(remaining)
-        push!(checks, _wrong_signature())
+        body = _wrong_signature()
     end
-    return
+    return _bind_arguments(bindings, body)
 end
 
 function signature_type(types, where_params)

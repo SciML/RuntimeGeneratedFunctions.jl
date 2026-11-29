@@ -141,6 +141,22 @@ end
     end
 end
 
+module DefaultScopeTest
+    using RuntimeGeneratedFunctions
+
+    RuntimeGeneratedFunctions.init(@__MODULE__)
+    const b = 9
+    native_positional(a = b, b = 1) = (a, b)
+    native_keywords(; a = b, b = 1) = (a, b)
+    positional = @RuntimeGeneratedFunction(:(f(a = b, b = 1) = (a, b)))
+    keywords = @RuntimeGeneratedFunction(:(f(; a = b, b = 1) = (a, b)))
+end
+
+@test DefaultScopeTest.positional() === DefaultScopeTest.native_positional() === (9, 1)
+@test DefaultScopeTest.keywords() === DefaultScopeTest.native_keywords() === (9, 1)
+@test DefaultScopeTest.positional(3) === DefaultScopeTest.native_positional(3) === (3, 1)
+@test DefaultScopeTest.keywords(; b = 3) === DefaultScopeTest.native_keywords(; b = 3) === (9, 3)
+
 module CallWorldTest
     using RuntimeGeneratedFunctions
 
