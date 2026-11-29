@@ -13,4 +13,11 @@ end
 (o::Offset)(x) = x + o.k
 offset_expr() = :(x -> $(Offset(5))(x) * $(Int32(2)))
 h = @RuntimeGeneratedFunction(offset_expr())
+typed = @RuntimeGeneratedFunction(
+    :(
+        function (x::Vector{T},) where {T <: Real}
+            (T, only(x))
+        end
+    )
+)
 end
