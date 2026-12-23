@@ -15,6 +15,10 @@ export RuntimeGeneratedFunction, @RuntimeGeneratedFunction, drop_expr
     eval(Expr(:public, :init, :get_expression))
 end
 
+mutable struct _Signature
+    const expression::Expr
+end
+
 """
     RuntimeGeneratedFunction(cache_module, context_module, function_expression;
         opaque_closures = true)
@@ -33,7 +37,9 @@ it represents one callable method and does not participate in method dispatch.
   `function_expression` are resolved. It must have been initialized with
   [`init`](@ref).
 - `function_expression::Expr`: an anonymous-function or function-definition
-  expression whose body becomes the callable function.
+  expression whose body becomes the callable function. Positional arity and
+  annotations are enforced without converting arguments. For example, a
+  generated `(x::Int) -> 7` accepts `1` and throws `MethodError` for `1.0`.
 
 # Keywords
 
@@ -65,14 +71,31 @@ struct RuntimeGeneratedFunction{argnames, cache_tag, context_tag, id, B} <: Func
     body::B
     function RuntimeGeneratedFunction(cache_tag, context_tag, ex; opaque_closures = true)
         def = splitdef(ex)
-        args = normalize_args(get(def, :args, Symbol[]))
+        args = get(def, :args, Symbol[])
         body = def[:body]
         if opaque_closures
             body = closures_to_opaque(body)
         end
-        id = expr_to_id(body)
-        cached_body = _cache_body(cache_tag, id, body)
-        return new{Tuple(args), cache_tag, context_tag, id, typeof(cached_body)}(cached_body)
+        if all(arg -> arg isa Symbol, args) && !haskey(def, :whereparams) &&
+                !haskey(def, :kwargs) && !haskey(def, :rtype)
+            id = expr_to_id(body)
+            cached = _cache_body(cache_tag, id, body)
+            signature = Tuple(args)
+        else
+            def[:head] = haskey(def, :rtype) ? :function : :(->)
+            def[:body] = body
+            delete!(def, :name)
+            delete!(def, :params)
+            if opaque_closures
+                for key in (:args, :kwargs)
+                    haskey(def, key) && (def[key] = map(_opaque_default, def[key]))
+                end
+            end
+            id, cached = _cache_signature(cache_tag, _Signature(combinedef(def)))
+            signatures = _resolve_signatures(cache_tag, context_tag, Val(id))
+            signature = _cache_resolved_signatures(cache_tag, context_tag, id, signatures)
+        end
+        return new{signature, cache_tag, context_tag, id, typeof(cached)}(cached)
     end
 
     # For internal use in deserialize() - doesn't check whether the body is in the cache!
@@ -90,6 +113,11 @@ struct RuntimeGeneratedFunction{argnames, cache_tag, context_tag, id, B} <: Func
         return new{argnames, cache_tag, context_tag, id, typeof(body)}(body)
     end
 end
+
+_body(x) = x
+_body(x::_Signature) = x.expression.args[2]
+
+Base.getproperty(f::RuntimeGeneratedFunction, name::Symbol) = _body(getfield(f, name))
 
 _argnames(::RuntimeGeneratedFunction{a}) where {a} = a
 _cache_tag(::RuntimeGeneratedFunction{a, ct}) where {a, ct} = ct
@@ -131,10 +159,9 @@ function drop_expr(@nospecialize(rgf::RuntimeGeneratedFunction))
     a, ct, cx, id = _argnames(rgf), _cache_tag(rgf), _context_tag(rgf), _id(rgf)
     @lock _cache_lock begin
         cache = getfield(parentmodule(ct), _cachename)
-        body = _cache_getindex(cache, id)
-        if body isa WeakRef
-            _cache_setindex!(cache, id, body.value)
-        end
+        entry = _cache_getindex(cache, id)
+        retained = _retain_cache_entry(entry)
+        entry === retained || _cache_setindex!(cache, id, retained)
     end
     return RuntimeGeneratedFunction{a, ct, cx, id}(nothing)
 end
@@ -219,29 +246,216 @@ function Base.show(
     }
     cache_mod = parentmodule(cache_tag)
     context_mod = parentmodule(context_tag)
-    func_expr = Expr(:->, Expr(:tuple, argnames...), _lookup_body(cache_tag, id))
+    func_expr = get_expression(f)
     return print(
         io, "RuntimeGeneratedFunction(#=in $cache_mod=#, #=using $context_mod=#, ",
         repr(func_expr), ")"
     )
 end
 
-function (f::RuntimeGeneratedFunction)(args::Vararg{Any, N}) where {N}
-    return generated_callfunc(f, args...)
+function (f::RuntimeGeneratedFunction)(args::Vararg{Any, N}; kwargs...) where {N}
+    return generated_callfunc(f, (; kwargs...), args...)
 end
 
 # We'll generate a method of this function in every module which wants to use
 # @RuntimeGeneratedFunction
 function generated_callfunc end
+function _resolve_signatures end
 
-function generated_callfunc_body(argnames, cache_tag, id, ˍ₋rgf₋args)
-    setup = (:($(argnames[i]) = @inbounds ˍ₋rgf₋args[$i]) for i in 1:length(argnames))
+function generated_callfunc_body(argnames, cache_tag, context_tag, id, nargs, kwnames)
     body = _lookup_body(cache_tag, id)
     @assert body !== nothing
+    if body isa _Signature
+        signatures = _lookup_resolved_signatures(cache_tag, context_tag, id, argnames)
+        return _signature_call(body, signatures, nargs, kwnames)
+    end
+    nargs == length(argnames) && isempty(kwnames) || return _wrong_signature()
+    setup = (:($(argnames[i]) = @inbounds ˍ₋rgf₋args[$i]) for i in 1:nargs)
     return quote
         $(setup...)
         $(body)
     end
+end
+
+_wrong_signature() = :(throw($MethodError(ˍ₋rgf, ˍ₋rgf₋args)))
+
+_dispatch_type(x) = typeof(x)
+_dispatch_type(::Type{T}) where {T} = Type{T}
+_argument_types(args::Tuple) = Tuple{map(_dispatch_type, args)...}
+
+struct _UnboundParameter end
+
+Base.@assume_effects :foldable function _where_parameters(actual, signature, names)
+    # This is Julia's method-signature intersection, including its static
+    # parameter environment (in binder order). Only the types enter staging.
+    _, parameters = ccall(
+        :jl_type_intersection_with_env, Any, (Any, Any), actual, signature
+    )
+    bindings = Dict{Symbol, Any}()
+    for value in parameters
+        bindings[signature.var.name] = value
+        signature = signature.body
+    end
+    return map(name -> get(bindings, name, _UnboundParameter()), names)
+end
+
+parameter_name(param::Symbol) = param
+parameter_name(param::Expr) = param.head === :comparison ? param.args[3] : first(param.args)
+
+function _resolved_signature_expression(cache_tag, id)
+    def = splitdef(_lookup_body(cache_tag, id).expression)
+    arguments = map(positional_argument, get(def, :args, Any[]))
+    where_params = get(def, :whereparams, [])
+    types = map(arguments) do arg
+        return arg.variadic ?
+            Expr(:curly, GlobalRef(Core, :Vararg), arg.annotation) : arg.annotation
+    end
+    # Staging in the context module resolves annotations at construction time,
+    # as Julia does for method definitions. Calls can specialize on those types.
+    full = signature_type(types, where_params)
+    first_optional = something(findfirst(arg -> arg.optional, arguments), length(arguments) + 1)
+    prefixes = (
+        signature_type(types[1:n], where_params) for n in (first_optional - 1):(length(types) - 1)
+    )
+    variadic = !isempty(arguments) && _vararg_annotation(last(arguments), where_params)
+    return Expr(:call, GlobalRef(@__MODULE__, :_resolved_signature_values), variadic, full, prefixes...)
+end
+
+function _vararg_annotation(arg, where_params)
+    arg.variadic && return true
+    annotation = arg.annotation
+    reference = annotation isa Expr && annotation.head === :curly ? first(annotation.args) : annotation
+    if (reference isa Symbol || reference isa GlobalRef || (reference isa Expr && reference.head === :.)) &&
+            !any(param -> parameter_name(param) === reference, where_params)
+        return :($typeof($reference) === $(typeof(Vararg)))
+    end
+    return false
+end
+
+function _resolved_signature_values(variadic, full, prefixes...)
+    tuple_type = full
+    while tuple_type isa UnionAll
+        tuple_type = tuple_type.body
+    end
+    tail = isempty(tuple_type.parameters) ? nothing : last(tuple_type.parameters)
+    return (variadic || tail isa typeof(Vararg), full, prefixes...)
+end
+
+function _signature_call(signature::_Signature, signatures, nargs, kwnames)
+    def = splitdef(signature.expression)
+    arguments = map(positional_argument, get(def, :args, Any[]))
+    vararg, expected = signatures
+    fixed = length(arguments) - vararg
+    required = count(arg -> !arg.optional, view(arguments, 1:fixed))
+    where_params = get(def, :whereparams, [])
+    if nargs < required || (!vararg && nargs > fixed)
+        return _wrong_signature()
+    end
+
+    supplied = min(nargs, fixed)
+    names = Tuple(map(parameter_name, where_params))
+    prefix = Any[]
+    if supplied < fixed
+        # Dispatch the supplied prefix before evaluating any positional defaults.
+        prefix_type = signatures[supplied - required + 3]
+        _check_signature!(prefix, prefix_type, :ˍ₋rgf₋args, names)
+    end
+
+    bindings = Any[]
+    for i in 1:fixed
+        arg = arguments[i]
+        value = i <= supplied ? :(@inbounds ˍ₋rgf₋args[$i]) : arg.default
+        push!(bindings, :($(arg.name) = $value))
+    end
+    values = :ˍ₋rgf₋args
+    if supplied < fixed
+        values = Expr(:tuple, (arg.name for arg in view(arguments, 1:fixed))...)
+    end
+    if vararg
+        push!(bindings, :($(last(arguments).name) = ˍ₋rgf₋args[$(fixed + 1):end]))
+    end
+
+    checks = Any[]
+    _check_signature!(checks, expected, values, names)
+    body = def[:body]
+    if haskey(def, :rtype)
+        rtype = gensym(:return_type)
+        body = Expr(
+            :block, :(local $rtype = $(def[:rtype])), Expr(:meta, Symbol("ret-type"), rtype), body
+        )
+    end
+    body = _bind_keywords(get(def, :kwargs, []), kwnames, body)
+    return Expr(:block, prefix..., _bind_arguments(bindings, Expr(:block, checks..., body)))
+end
+
+function _bind_arguments(bindings, body)
+    # Each default sees preceding bindings, while its own name and subsequent
+    # names still resolve in the enclosing scope.
+    return isempty(bindings) ? body : Expr(:let, Expr(:block, bindings...), body)
+end
+
+function _checked_keyword(value, annotation)
+    value isa annotation || throw(TypeError(Symbol("keyword argument"), "", annotation, value))
+    return value
+end
+
+function _bind_keywords(arguments, kwnames, body)
+    bindings = Any[]
+    rest = nothing
+    remaining = Symbol[kwnames...]
+    for raw in arguments
+        arg = positional_argument(raw)
+        if arg.variadic
+            rest = arg.name
+            continue
+        end
+        name = QuoteNode(arg.name)
+        value = if arg.name in kwnames
+            filter!(!=(arg.name), remaining)
+            :($getproperty(ˍ₋rgf₋kwargs, $name))
+        elseif arg.optional
+            arg.default
+        else
+            :(throw($UndefKeywordError($name)))
+        end
+        push!(
+            bindings, :($(arg.name) = $_checked_keyword($value, $(arg.annotation)))
+        )
+    end
+    if rest !== nothing
+        values = Expr(:tuple, (Expr(:call, getproperty, :ˍ₋rgf₋kwargs, QuoteNode(k)) for k in remaining)...)
+        rest_kwargs = :($NamedTuple{$(QuoteNode(Tuple(remaining)))}($values))
+        push!(bindings, :($rest = $pairs($rest_kwargs)))
+    elseif !isempty(remaining)
+        body = _wrong_signature()
+    end
+    return _bind_arguments(bindings, body)
+end
+
+function signature_type(types, where_params)
+    tuple = Expr(:curly, GlobalRef(Core, :Tuple), types...)
+    return isempty(where_params) ? tuple : Expr(:where, tuple, where_params...)
+end
+
+function _check_signature!(checks, signature, values, names)
+    actual = gensym(:argument_types)
+    push!(checks, :(local $actual = $_argument_types($values)))
+    push!(checks, :($actual <: $signature || $(_wrong_signature())))
+    if !isempty(names)
+        parameters = gensym(:parameters)
+        push!(checks, :(local $parameters = $_where_parameters($actual, $signature, $(QuoteNode(names)))))
+        for (i, name) in enumerate(names)
+            push!(checks, :(local $name))
+            push!(
+                checks, :(
+                    if !($parameters[$i] isa Union{$TypeVar, $_UnboundParameter})
+                        $name = $parameters[$i]
+                    end
+                )
+            )
+        end
+    end
+    return
 end
 
 ### Body caching and lookup
@@ -346,10 +560,75 @@ function _cache_body(cache_tag, id, body)
     end
 end
 
+struct _SignatureCacheEntry
+    bindings::Vector{WeakRef}
+    definition::Union{WeakRef, _Signature}
+end
+
+_cached_value(entry) = entry
+_cached_value(entry::WeakRef) = entry.value
+_cached_value(entry::_SignatureCacheEntry) = _cached_value(entry.definition)
+_retain_cache_entry(entry) = _cached_value(entry)
+function _retain_cache_entry(entry::_SignatureCacheEntry)
+    entry.definition isa WeakRef || return entry
+    return _SignatureCacheEntry(entry.bindings, entry.definition.value)
+end
+
+function _cache_signature(cache_tag, signature)
+    modules = Module[]
+    digest = expr_to_id(signature.expression, modules)
+    return lock(_cache_lock) do
+        cache = getfield(parentmodule(cache_tag), _cachename)
+        slot = 1
+        while true
+            id = (digest, slot)
+            entry = _cache_get(cache, id)
+            if entry isa _NotFound
+                _cache_setindex!(cache, id, _SignatureCacheEntry(WeakRef.(modules), WeakRef(signature)))
+                return id, signature
+            elseif length(entry.bindings) == length(modules) &&
+                    all(i -> entry.bindings[i].value === modules[i], eachindex(modules))
+                cached = _cached_value(entry)
+                if isnothing(cached)
+                    _cache_setindex!(cache, id, _SignatureCacheEntry(entry.bindings, WeakRef(signature)))
+                    return id, signature
+                end
+                return id, cached
+            end
+            # The digest is stable across processes, so equal module paths hash
+            # alike. Never recycle a slot for different bindings: Julia may
+            # already have compiled a call for that slot even after its AST dies.
+            slot += 1
+        end
+    end
+end
+
 function _lookup_body(cache_tag, id)
     cache = getfield(parentmodule(cache_tag), _cachename)
     body = _cache_getindex(cache, id)
-    return body isa WeakRef ? body.value : body
+    return _cached_value(body)
+end
+
+function _cache_resolved_signatures(cache_tag, context_tag, id, signatures)
+    # A UnionAll can lose its static variable when used as a type parameter.
+    # Keep the original signature values alongside the canonical source.
+    return lock(_cache_lock) do
+        cache = getfield(parentmodule(cache_tag), _cachename)
+        key = (id, context_tag)
+        entries = _cache_get(cache, key)
+        entries isa _NotFound && (entries = ())
+        slot = findfirst(existing -> existing == signatures, entries)
+        if isnothing(slot)
+            _cache_setindex!(cache, key, (entries..., signatures))
+            slot = length(entries) + 1
+        end
+        return slot
+    end
+end
+
+function _lookup_resolved_signatures(cache_tag, context_tag, id, slot)
+    cache = getfield(parentmodule(cache_tag), _cachename)
+    return _cache_getindex(cache, (id, context_tag))[slot]
 end
 
 """
@@ -400,12 +679,13 @@ function init(mod)
                     #   https://github.com/NHDaly/StagedFunctions.jl/blob/master/src/StagedFunctions.jl#L30
                     # `where`-parameters are bound inside the generated body, so they need hygienic names like `ˍ₋rgf₋args`.
                     @inline @generated function $RuntimeGeneratedFunctions.generated_callfunc(
-                            ::$RuntimeGeneratedFunctions.RuntimeGeneratedFunction{
+                            ˍ₋rgf::$RuntimeGeneratedFunctions.RuntimeGeneratedFunction{
                                 ˍ₋rgf₋argnames,
                                 ˍ₋rgf₋cache_tag,
                                 $_tagname,
                                 ˍ₋rgf₋id,
                             },
+                            ˍ₋rgf₋kwargs::NamedTuple,
                             ˍ₋rgf₋args...
                         ) where {
                             ˍ₋rgf₋argnames,
@@ -413,10 +693,15 @@ function init(mod)
                             ˍ₋rgf₋id,
                         }
                         return $RuntimeGeneratedFunctions.generated_callfunc_body(
-                            ˍ₋rgf₋argnames,
-                            ˍ₋rgf₋cache_tag,
-                            ˍ₋rgf₋id, ˍ₋rgf₋args
+                            ˍ₋rgf₋argnames, ˍ₋rgf₋cache_tag, $_tagname,
+                            ˍ₋rgf₋id, length(ˍ₋rgf₋args), fieldnames(ˍ₋rgf₋kwargs)
                         )
+                    end
+
+                    @generated function $RuntimeGeneratedFunctions._resolve_signatures(
+                            ::Type{C}, ::Type{$_tagname}, ::Val{I},
+                        ) where {C, I}
+                        return $RuntimeGeneratedFunctions._resolved_signature_expression(C, I)
                     end
                 end
             )
@@ -427,16 +712,48 @@ end
 ###
 ### Utilities
 ###
-normalize_args(args::Vector) = map(normalize_args, args)
-normalize_args(arg::Symbol) = arg
-function normalize_args(arg::Expr)
-    arg.head === :(::) || error("argument malformed. Got $arg")
-    return arg.args[1]
+argument_name(arg::Symbol) = arg
+function argument_name(arg::Expr)
+    if arg.head === :(...)
+        return argument_name(only(arg.args))
+    elseif arg.head === :kw || arg.head === :(=)
+        return argument_name(first(arg.args))
+    elseif arg.head === :(::)
+        return length(arg.args) == 1 ? nothing : argument_name(first(arg.args))
+    end
+    throw(ArgumentError("argument malformed. Got $arg"))
 end
 
-function expr_to_id(ex)
+function positional_argument(arg)
+    optional = arg isa Expr && (arg.head === :kw || arg.head === :(=))
+    default = optional ? last(arg.args) : nothing
+    arg = optional ? first(arg.args) : arg
+    variadic = arg isa Expr && arg.head === :(...)
+    arg = variadic ? only(arg.args) : arg
+    annotation = arg isa Expr && arg.head === :(::) ? last(arg.args) : GlobalRef(Core, :Any)
+    name = argument_name(arg)
+    return (;
+        name = isnothing(name) ? gensym(:argument) : name,
+        annotation, optional, default, variadic,
+    )
+end
+
+_opaque_default(arg) = arg
+function _opaque_default(arg::Expr)
+    if arg.head === :kw || arg.head === :(=)
+        return Expr(arg.head, first(arg.args), closures_to_opaque(last(arg.args)))
+    end
+    return arg
+end
+
+struct _ExpressionHashState
+    seen::IdDict{Any, Int}
+    modules::Union{Nothing, Vector{Module}}
+end
+
+function expr_to_id(ex, modules = nothing)
     io = IOBuffer()
-    _hash_expr!(io, ex, IdDict{Any, Int}())
+    _hash_expr!(io, ex, _ExpressionHashState(IdDict{Any, Int}(), modules))
     return Tuple(reinterpret(UInt32, sha1(take!(io))))
 end
 
@@ -456,7 +773,8 @@ _hash_tag!(io, tag::Char) = write(io, UInt8(tag))
 _hash_int!(io, n::Integer) = write(io, n % UInt64)
 # Symbols cannot contain NUL.
 _hash_sym!(io, s::Symbol) = (write(io, s); write(io, 0x00))
-function _hash_module!(io, m::Module)
+function _hash_module!(io, m::Module, state)
+    isnothing(state.modules) || push!(state.modules, m)
     names = fullname(m)
     _hash_int!(io, length(names))
     for name in names
@@ -485,15 +803,15 @@ function _hash_expr!(io, x::_NumberLeaf, seen)
     _hash_sym!(io, nameof(typeof(x)))
     return write(io, x isa Char ? reinterpret(UInt32, x) : x)
 end
-_hash_expr!(io, x::Module, seen) = (_hash_tag!(io, 'm'); _hash_module!(io, x))
+_hash_expr!(io, x::Module, seen) = (_hash_tag!(io, 'm'); _hash_module!(io, x, seen))
 function _hash_expr!(io, x::GlobalRef, seen)
     _hash_tag!(io, 'g')
-    _hash_module!(io, x.mod)
+    _hash_module!(io, x.mod, seen)
     return _hash_sym!(io, x.name)
 end
 function _hash_expr!(io, T::DataType, seen)
     _hash_tag!(io, 'D')
-    _hash_module!(io, T.name.module)
+    _hash_module!(io, T.name.module, seen)
     _hash_sym!(io, T.name.name)
     for p in T.parameters
         _hash_expr!(io, p, seen)
@@ -534,12 +852,12 @@ end
 function _hash_expr!(io, @nospecialize(x), seen)
     T = typeof(x)
     if ismutabletype(T)
-        n = get(seen, x, 0)
+        n = get(seen.seen, x, 0)
         if n != 0
             _hash_tag!(io, '&')
             return _hash_int!(io, n)
         end
-        seen[x] = length(seen) + 1
+        seen.seen[x] = length(seen.seen) + 1
     end
     _hash_tag!(io, 'o')
     _hash_expr!(io, T, seen)
@@ -645,7 +963,7 @@ Retrieve the function expression from a `RuntimeGeneratedFunction`.
 # Returns
 
 - An anonymous-function `Expr` containing the normalized argument names and the
-  cached body.
+  cached body, with argument annotations when provided.
 
 This works even if [`drop_expr`](@ref) has been called on the function, as long as
 the expression is still in the cache (i.e., at least one `RuntimeGeneratedFunction`
@@ -671,7 +989,39 @@ function get_expression(
         id,
         B,
     }
-    return func_expr = Expr(:->, Expr(:tuple, argnames...), _lookup_body(cache_tag, id))
+    body = _lookup_body(cache_tag, id)
+    body isa _Signature && return body.expression
+    return Expr(:->, Expr(:tuple, argnames...), body)
+end
+
+struct _SerializedSignature{cache_tag, context_tag}
+    expression::Expr
+    signatures::Tuple
+    dropped::Bool
+end
+
+function Serialization.serialize(
+        s::AbstractSerializer,
+        f::RuntimeGeneratedFunction{argnames, cache_tag, context_tag, id, _Signature},
+    ) where {argnames, cache_tag, context_tag, id}
+    signatures = _lookup_resolved_signatures(cache_tag, context_tag, id, argnames)
+    return serialize(
+        s, _SerializedSignature{cache_tag, context_tag}(
+            get_expression(f), signatures, false,
+        )
+    )
+end
+
+function Serialization.deserialize(
+        s::AbstractSerializer, ::Type{_SerializedSignature{cache_tag, context_tag}},
+    ) where {cache_tag, context_tag}
+    signature = _Signature(deserialize(s))
+    signatures = deserialize(s)
+    dropped = deserialize(s)
+    id, cached = _cache_signature(cache_tag, signature)
+    slot = _cache_resolved_signatures(cache_tag, context_tag, id, signatures)
+    f = RuntimeGeneratedFunction{slot, cache_tag, context_tag, id}(cached)
+    return dropped ? drop_expr(f) : f
 end
 
 struct _SerializedRuntimeGeneratedFunction{argnames, cache_tag, context_tag, id, B}
@@ -691,6 +1041,14 @@ function Serialization.serialize(
         id,
     }
     body = _lookup_body(cache_tag, id)
+    if body isa _Signature
+        signatures = _lookup_resolved_signatures(cache_tag, context_tag, id, argnames)
+        return serialize(
+            s, _SerializedSignature{cache_tag, context_tag}(
+                body.expression, signatures, true,
+            )
+        )
+    end
     proxy = _SerializedRuntimeGeneratedFunction{
         argnames, cache_tag, context_tag, id, typeof(body),
     }(body)

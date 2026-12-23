@@ -47,6 +47,171 @@ f3 = @RuntimeGeneratedFunction(ex3)
 
 @test f1 isa Function
 
+@testset "Argument type and arity constraints" begin
+    typed = @RuntimeGeneratedFunction(:((x::Int) -> 7))
+    @test typed(41) === 7
+    @test_throws MethodError typed(1.0)
+
+    unary = @RuntimeGeneratedFunction(:(x -> x))
+    @test_throws MethodError unary()
+    @test_throws MethodError unary(1, 2)
+
+    reassign = (x::Float32) -> (x = 1 / 3; x)
+    rgf_reassign = @RuntimeGeneratedFunction(:((x::Float32) -> (x = 1 / 3; x)))
+    @test rgf_reassign(1.0f0) === reassign(1.0f0)
+    @test @RuntimeGeneratedFunction(:((::Int) -> 7))(41) === 7
+    for ex in (
+            :(
+                function (x::Vector{T},) where {T}
+                    T
+                end
+            ),
+            :(
+                function (x::Vector{T},) where {T <: Real}
+                    T
+                end
+            ),
+            :(
+                function (x::Vector{T},) where {T, S}
+                    T
+                end
+            ),
+        )
+        @test @RuntimeGeneratedFunction(ex)([1]) === Int
+    end
+    diagonal = @RuntimeGeneratedFunction(
+        :(
+            function (x::T, y::T) where {T}
+                T
+            end
+        )
+    )
+    @test diagonal(1, 2) === Int
+    @test_throws MethodError diagonal(1, 2.0)
+
+    plain = @RuntimeGeneratedFunction(:(x -> x + 1))
+    @test (@inferred plain(41)) === 42
+    for f in (plain, typed)
+        @test hasproperty(f, :body)
+        @test f.body.head === :block
+        @test drop_expr(f).body === nothing
+    end
+    @test @RuntimeGeneratedFunction(:(x -> $(plain.body)))(41) === 42
+end
+
+@testset "Other signature forms" begin
+    arguments(x::Int, y::Int = x + 1; scale::Int = 2, extra...) =
+        (scale * (x + y), (; extra...))
+    rgf = @RuntimeGeneratedFunction(
+        :(f(x::Int, y::Int = x + 1; scale::Int = 2, extra...) = (scale * (x + y), (; extra...)))
+    )
+    @test rgf(1) === arguments(1)
+    @test rgf(1, 3; scale = 4, extra = 5) === arguments(1, 3; scale = 4, extra = 5)
+    @test_throws TypeError rgf(1; scale = 1.0)
+    @test_throws MethodError rgf(1.0)
+
+    varargs = @RuntimeGeneratedFunction(:(f(x::Int, xs::Vararg{T, N}) where {T, N} = (N, T, xs)))
+    @test varargs(1, 2, 3) === (2, Int, (2, 3))
+    @test_throws MethodError varargs(1, 2, 3.0)
+    @test @RuntimeGeneratedFunction(:(f(x::Int)::Float64 = return x))(2) === 2.0
+    @test @RuntimeGeneratedFunction(:((Int::Int) -> Int))(2) === 2
+    @test @RuntimeGeneratedFunction(:(f(x::Type{T}) where {T} = T))(Int) === Int
+    @test @RuntimeGeneratedFunction(:(f(x::T, y = zero(T)) where {T} = (x, y)))(2) === (2, 0)
+end
+
+const FixedTail = Vararg{Int, 2}
+
+@testset "Closure defaults and vararg bindings" begin
+    native_positional(x, g = y -> y + x) = g(2)
+    native_keywords(x; g = y -> y + x) = g(2)
+    positional = @RuntimeGeneratedFunction(:(f(x, g = (y -> y + x)) = g(2)))
+    keywords = @RuntimeGeneratedFunction(:(f(x; g = (y -> y + x)) = g(2)))
+    @test positional(3) === native_positional(3) === 5
+    @test keywords(3) === native_keywords(3) === 5
+    @test positional(3, identity) === native_positional(3, identity) === 2
+    @test keywords(3; g = identity) === native_keywords(3; g = identity) === 2
+
+    native_vararg(xs::Core.Vararg{Int}) = xs
+    qualified = @RuntimeGeneratedFunction(:(f(xs::Core.Vararg{Int}) = xs))
+    explicit = @RuntimeGeneratedFunction(
+        Expr(:->, Expr(:(::), :xs, Expr(:curly, GlobalRef(Core, :Vararg), :Int)), :xs)
+    )
+    for f in (qualified, explicit), xs in ((), (1,), (1, 2))
+        @test f(xs...) === native_vararg(xs...) === xs
+    end
+    native_fixed(xs::FixedTail) = xs
+    aliased = @RuntimeGeneratedFunction(:(f(xs::FixedTail) = xs))
+    @test aliased(1, 2) === native_fixed(1, 2) === (1, 2)
+    @test_throws MethodError aliased(1)
+end
+
+@testset "Annotations retain their module bindings" begin
+    int_context, float_context = Module(:TypeContext), Module(:TypeContext)
+    Core.eval(int_context, :(const NumberType = Int))
+    Core.eval(float_context, :(const NumberType = Float64))
+    signature(mod, order) =
+        Expr(:->, Expr(:(::), :x, GlobalRef(mod, :NumberType)), Expr(:block, order, :x))
+    for (a, b, good_a, good_b, order) in (
+            (int_context, float_context, 1, 1.0, 1),
+            (float_context, int_context, 1.0, 1, 2),
+        )
+        fa = @RuntimeGeneratedFunction(signature(a, order))
+        fb = @RuntimeGeneratedFunction(signature(b, order))
+        @test fa(good_a) === good_a
+        @test fb(good_b) === good_b
+        @test_throws MethodError fb(good_a)
+        @test typeof(fa) !== typeof(fb)
+        @test typeof(fb) === typeof(@RuntimeGeneratedFunction(signature(b, order)))
+        args = RuntimeGeneratedFunctions.get_expression(drop_expr(fb)).args[1]
+        @test args.args[2] === GlobalRef(b, :NumberType)
+    end
+end
+
+module DefaultScopeTest
+    using RuntimeGeneratedFunctions
+
+    RuntimeGeneratedFunctions.init(@__MODULE__)
+    const b = 9
+    native_positional(a = b, b = 1) = (a, b)
+    native_keywords(; a = b, b = 1) = (a, b)
+    positional = @RuntimeGeneratedFunction(:(f(a = b, b = 1) = (a, b)))
+    keywords = @RuntimeGeneratedFunction(:(f(; a = b, b = 1) = (a, b)))
+end
+
+@test DefaultScopeTest.positional() === DefaultScopeTest.native_positional() === (9, 1)
+@test DefaultScopeTest.keywords() === DefaultScopeTest.native_keywords() === (9, 1)
+@test DefaultScopeTest.positional(3) === DefaultScopeTest.native_positional(3) === (3, 1)
+@test DefaultScopeTest.keywords(; b = 3) === DefaultScopeTest.native_keywords(; b = 3) === (9, 3)
+
+module CallWorldTest
+    using RuntimeGeneratedFunctions
+
+    RuntimeGeneratedFunctions.init(@__MODULE__)
+    helper(x) = x + 1
+    direct = @RuntimeGeneratedFunction(:((x::Int) -> helper(x)))
+    nested = @RuntimeGeneratedFunction(:(x -> (y -> helper(y))))
+    saved = nested(0)
+    ArgumentType = Int
+    typed_expr = :((x::ArgumentType) -> x)
+    typed = @RuntimeGeneratedFunction(typed_expr)
+end
+
+@test CallWorldTest.direct(1) === 2
+@eval CallWorldTest helper(x::Int) = x + 100
+@test CallWorldTest.direct(1) === 101
+@test CallWorldTest.saved(1) === 2
+@test CallWorldTest.nested(0)(1) === 101
+@eval CallWorldTest ArgumentType = Float64
+@test CallWorldTest.typed(41) === 41
+@test_throws MethodError CallWorldTest.typed(41.0)
+@test @RuntimeGeneratedFunction(CallWorldTest, CallWorldTest.typed_expr)(41.0) === 41.0
+
+@generated function build_during_generation(::Val{N}) where {N}
+    rgf = @RuntimeGeneratedFunction(:((x::Int) -> x + $N))
+    return :($rgf(3))
+end
+@test build_during_generation(Val(11)) === 14
+
 function evaluate_through_function_interface(f::Function, value)
     return f(value)
 end
@@ -110,6 +275,8 @@ using RGFPrecompTest
 @test RGFPrecompTest.f(1, 2) == 3
 @test RGFPrecompTest.g(40) == 42
 @test RGFPrecompTest.h(1) == 12
+@test RGFPrecompTest.typed([42]) === (Int, 42)
+@test_throws MethodError RGFPrecompTest.typed(["42"])
 # Rebuilding the expression at runtime must hit the body cached at precompile time.
 @test typeof(RuntimeGeneratedFunction(RGFPrecompTest, RGFPrecompTest, RGFPrecompTest.offset_expr())) ===
     typeof(RGFPrecompTest.h)
@@ -275,11 +442,16 @@ ex = :(x -> [2i for i in 1:x])
 
 serialize_script = joinpath(@__DIR__, "shared", "serialize_rgf.jl")
 buf = IOBuffer(read(`$julia --startup-file=no --project=$proj $serialize_script`))
-deserialized_f, deserialized_g = deserialize(buf)
+deserialized_f, deserialized_g, deserialized_typed, deserialized_dropped_typed = deserialize(buf)
 @test deserialized_f(11) == "Hi from a separate process. x=11"
 @test deserialized_f.body isa Expr
 @test deserialized_g(12) == "Serialization with dropped body. y=12"
 @test deserialized_g.body isa Nothing
+@test deserialized_typed([42]) === (Int, 42)
+@test deserialized_typed.body isa Expr
+@test deserialized_dropped_typed([42]) === (Int, 42)
+@test deserialized_dropped_typed.body isa Nothing
+@test_throws MethodError deserialized_dropped_typed(["42"])
 
 # deepcopy
 ff = @RuntimeGeneratedFunction(:(x -> [x, x + 1]))
