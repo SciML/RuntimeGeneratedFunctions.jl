@@ -1,7 +1,7 @@
 module RuntimeGeneratedFunctions
 
-using ExprTools: ExprTools, combinedef, splitdef
-using SHA: SHA, sha1
+using ExprTools: combinedef, splitdef
+using SHA: sha1
 using Serialization: Serialization, AbstractSerializer, deserialize, serialize
 
 export RuntimeGeneratedFunction, @RuntimeGeneratedFunction, drop_expr
