@@ -586,7 +586,11 @@ closures_to_opaque(x, _ = nothing) = x
 _tconvert(T, x) = Expr(:(::), Expr(:call, GlobalRef(Base, :convert), T, x), T)
 function closures_to_opaque(ex::Expr, return_type = nothing)
     head, args = ex.head, ex.args
-    fdef = splitdef(ex; throw = false)
+    fdef = if head === :function || head === :(=) || head === :(->)
+        splitdef(ex; throw = false)
+    else
+        nothing
+    end
     if fdef !== nothing
         body = get(fdef, :body, nothing)
         if haskey(fdef, :rtype)

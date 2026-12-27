@@ -230,6 +230,26 @@ end
 ex = :(x -> (y -> x + y))
 @test @RuntimeGeneratedFunction(ex)(2)(3) === 5
 
+@testset "Opaque rewrite distinguishes function definition heads" begin
+    ex = :(
+        x -> begin
+            short(y) = x + y
+            function long(y)
+                return short(y) + 1
+            end
+            result = sum(long(y) for y in 1:2)
+            return result
+        end
+    )
+    @test @RuntimeGeneratedFunction(ex)(2) === 9
+
+    empty_body = Expr(:->, Expr(:tuple), Expr(:block))
+    @test @RuntimeGeneratedFunction(empty_body)() === nothing
+
+    qualified_definition = :(x -> (Base.sin(y) = x + y))
+    @test_throws "Unsupported function definition" @RuntimeGeneratedFunction(qualified_definition)
+end
+
 # used to stack overflow due to RGF calling itself, #146
 f(x) = x + 1
 ex = :(
